@@ -8,6 +8,7 @@ import math
 import sqlite3
 import threading
 from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -278,10 +279,22 @@ def _make_snippet(
         needle = query_text.strip()
         if needle:
             hay_cf = search_text_cf if search_text_cf is not None else search_text.casefold()
-            pos = hay_cf.find(needle.casefold())
+            needle_cf = needle.casefold()
+            pos = hay_cf.find(needle_cf)
             if pos >= 0:
-                start = max(0, pos - 40)
-                end = min(len(search_text), pos + len(needle) + 80)
+                match_start, match_end = pos, pos + len(needle_cf)
+                if len(hay_cf) != len(search_text):
+                    # A folded match can start or end inside an expansion (ß → ss).
+                    offset = 0
+                    for i, char in enumerate(search_text):
+                        if offset <= pos:
+                            match_start = i
+                        offset += len(char.casefold())
+                        if offset >= match_end:
+                            match_end = i + 1
+                            break
+                start = max(0, match_start - 40)
+                end = min(len(search_text), match_end + 80)
                 excerpt = search_text[start:end].strip()
                 prefix = "..." if start > 0 else ""
                 suffix = "..." if end < len(search_text) else ""
@@ -525,47 +538,56 @@ class SQLiteCassetteStore:
         *,
         encryption_key: str | bytes | None = None,
     ) -> int:
-        """Load all cassette files under `root_dir` into this SQLite store in a single commit."""
+        """Import one cassette at a time in a single transaction.
+
+        Only paths are collected for sorting. The store lock covers all file reads
+        and upserts; after the first write, other SQLite writers may have to wait
+        until the entire import commits or rolls back.
+        """
         root = Path(root_dir).resolve()
         if not root.is_dir():
             raise TapeNotFoundError(f"Directory not found: {root}")
         eff_load_key = self._encryption_key if encryption_key is None else encryption_key
-        batch: list[tuple[Any, ...]] = []
-        for path in iter_cassette_files(root):
-            resolved = path.resolve()
-            if not resolved.is_relative_to(root):
-                continue
-            rel_key = resolved.relative_to(root).as_posix()
-            cassette = Cassette.load(resolved, encryption_key=eff_load_key)
-            batch.append(self._build_upsert_params(rel_key, cassette))
-        if batch:
-            with self._lock:
-                self._conn.executemany(_UPSERT_CASSETTE_SQL, batch)
-                self._conn.commit()
-        return len(batch)
+        paths = iter_cassette_files(root)
+        count = 0
+        with self._lock, self._conn:
+            for path in paths:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                rel_key = resolved.relative_to(root).as_posix()
+                cassette = Cassette.load(resolved, encryption_key=eff_load_key)
+                self._conn.execute(
+                    _UPSERT_CASSETTE_SQL, self._build_upsert_params(rel_key, cassette)
+                )
+                count += 1
+        return count
 
     def export_directory(self, dest_dir: str | Path) -> int:
-        """Write every cassette stored in SQLite out to `dest_dir` preserving relative keys."""
+        """Export one row at a time in key order from a single SQLite snapshot.
+
+        The store lock covers file writes too. Other WAL connections can write,
+        but the open reader may delay checkpointing. Files already written remain
+        on disk if a later export fails.
+        """
         root = Path(dest_dir).resolve()
         root.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT key, payload FROM cassettes ORDER BY key ASC"
-            ).fetchall()
         count = 0
-        for row in rows:
-            key = str(row["key"])
-            clean_key = _validate_store_key(key)
-            target = (root / clean_key).resolve()
-            if target == root or not target.is_relative_to(root):
-                raise ValueError(f"Cassette store key escapes destination directory: {key!r}")
-            cassette = Cassette.from_bytes(
-                bytes(row["payload"]),
-                path=target,
-                encryption_key=self._encryption_key,
-            )
-            cassette.save(encryption_key=self._encryption_key)
-            count += 1
+        sql = "SELECT key, payload FROM cassettes ORDER BY key ASC"
+        with self._lock, closing(self._conn.execute(sql)) as rows:
+            for row in rows:
+                key = str(row["key"])
+                clean_key = _validate_store_key(key)
+                target = (root / clean_key).resolve()
+                if target == root or not target.is_relative_to(root):
+                    raise ValueError(f"Cassette store key escapes destination directory: {key!r}")
+                cassette = Cassette.from_bytes(
+                    bytes(row["payload"]),
+                    path=target,
+                    encryption_key=self._encryption_key,
+                )
+                cassette.save(encryption_key=self._encryption_key)
+                count += 1
         return count
 
 
