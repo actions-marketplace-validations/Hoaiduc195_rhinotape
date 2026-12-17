@@ -3845,6 +3845,44 @@ def _cmd_lock(
     return 0
 
 
+def _cmd_lock_diff(old: Path, new: Path, *, as_json: bool = False) -> int:
+    """Compare archived manifests without opening cassettes or a blob store."""
+    from rhinotape.cas_store import load_lockfile
+
+    try:
+        before = load_lockfile(old)["entries"]
+        after = load_lockfile(new)["entries"]
+    except (TapeError, ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    changes = []
+    for path in sorted(before.keys() | after.keys()):
+        left, right = before.get(path), after.get(path)
+        if left == right:
+            continue
+        if left is None:
+            status = "added"
+        elif right is None:
+            status = "removed"
+        else:
+            status = "modified"
+        changes.append({"path": path, "status": status, "old": left, "new": right})
+
+    if as_json:
+        print(json.dumps({"changes": changes}, indent=2))
+    elif not changes:
+        print("No changes.")
+    else:
+        for change in changes:
+            print(f"{change['status'].upper()}: {change['path']!r}")
+            for side in ("old", "new"):
+                entry = change[side]
+                if entry is not None:
+                    print(f"  {side}: size={entry['size']} sha256={entry['sha256']}")
+    return 1 if changes else 0
+
+
 def _cmd_push(
     directory: Path,
     *,
@@ -3875,14 +3913,21 @@ def _cmd_pull(
     remote: str,
     lock_path: Path | None = None,
     force: bool = False,
+    dry_run: bool = False,
     as_json: bool = False,
 ) -> int:
     """Pull cassettes from remote CAS store with SHA-256 verification."""
     from rhinotape.cas_store import pull_cassettes
 
-    result = pull_cassettes(directory, remote, lock_path=lock_path, force=force)
+    result = pull_cassettes(directory, remote, lock_path=lock_path, force=force, dry_run=dry_run)
     if as_json:
         print(json.dumps(result, indent=2))
+    elif dry_run:
+        print(
+            f"Dry run: {result['files']} file(s): {result['up_to_date']} up-to-date, "
+            f"{result['missing']} missing, {result['different']} different; "
+            f"{result['would_download']} would be downloaded <- {remote}"
+        )
     else:
         print(
             f"Pulled {result['downloaded']} cassette(s) ({result['bytes']} bytes, "
@@ -4397,6 +4442,7 @@ _CLI_HELP_CATEGORIES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "prune",
             "gc",
             "lock",
+            "lock-diff",
             "push",
             "pull",
             "bundle",
@@ -5618,6 +5664,15 @@ def _build_parser_internal(
     p_lock.add_argument("--check", action="store_true", help="Exit 1 if lockfile drifted.")
     p_lock.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
+    p_lock_diff = sub.add_parser(
+        "lock-diff",
+        help="Compare two lockfiles without fetching blobs.",
+        description="Compare lockfiles offline. Exit 0 if equal, 1 if different, 2 on error.",
+    )
+    p_lock_diff.add_argument("old", type=Path, metavar="OLD")
+    p_lock_diff.add_argument("new", type=Path, metavar="NEW")
+    p_lock_diff.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
     p_push = sub.add_parser(
         "push",
         help="Upload deduplicated SHA-256 cassette blobs to an HTTP/S3/file CAS remote.",
@@ -5636,6 +5691,11 @@ def _build_parser_internal(
     p_pull.add_argument("--lock", type=Path, default=None, dest="lock_path")
     p_pull.add_argument(
         "--force", action="store_true", help="Re-download even if local SHA matches."
+    )
+    p_pull.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report up-to-date/missing/different cassettes without writing or downloading.",
     )
     p_pull.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
@@ -13088,6 +13148,8 @@ def main(argv: list[str] | None = None) -> int:
                 check=args.check,
                 as_json=args.as_json,
             )
+        if args.command == "lock-diff":
+            return _cmd_lock_diff(args.old, args.new, as_json=args.as_json)
         if args.command == "push":
             return _cmd_push(
                 args.directory,
@@ -13101,6 +13163,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote=args.remote,
                 lock_path=args.lock_path,
                 force=args.force,
+                dry_run=args.dry_run,
                 as_json=args.as_json,
             )
         if args.command == "import":

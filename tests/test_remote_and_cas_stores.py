@@ -379,6 +379,43 @@ def test_tiered_store_and_cas_lock_push_pull_tamper_protection(tmp_path: Path) -
     assert build_lockfile(tmp_path / "missing_dir")["entries"] == {}
 
 
+def test_push_invalid_remote_leaves_lock_absent(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unsupported CAS remote"):
+        push_cassettes(tmp_path, "invalid://remote")
+    assert not (tmp_path / LOCKFILE_NAME).exists()
+
+
+@pytest.mark.parametrize("existing_lock", [False, True])
+def test_push_publishes_lock_only_after_all_uploads(tmp_path: Path, existing_lock: bool) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    lock = tmp_path / "release.lock.json"
+    if existing_lock:
+        write_lockfile(src, lock)
+    previous = lock.read_bytes() if existing_lock else None
+    for name in ("a", "b"):
+        CassetteBuilder(src / f"{name}.tape.json").add_openai_chat(name).save()
+
+    remote = (tmp_path / "blobs").as_uri()
+    get_blob, put_blob = make_remote_blob_callbacks(remote)
+    uploaded: list[str] = []
+
+    def fail_second(digest: str, data: bytes) -> None:
+        if uploaded:
+            raise OSError("upload interrupted")
+        put_blob(digest, data)
+        uploaded.append(digest)
+
+    with pytest.raises(OSError, match="upload interrupted"):
+        push_cassettes(src, (get_blob, fail_second), lock_path=lock)
+    assert (lock.read_bytes() if lock.exists() else None) == previous
+    assert get_blob(uploaded[0]) == (src / "a.tape.json").read_bytes()
+
+    assert cli_main(["push", str(src), "--remote", remote, "--lock", str(lock)]) == 0
+    assert load_lockfile(lock) == build_lockfile(src)
+    assert not (src / LOCKFILE_NAME).exists()
+
+
 @pytest.mark.parametrize("backend", ["http", "s3"])
 @pytest.mark.parametrize(
     ("status", "header", "enabled", "retries", "expected_sleeps", "expected_calls"),
@@ -468,3 +505,192 @@ def test_remote_retry_after_policy(
     assert len({id(request) for request in requests}) == expected_calls
     assert sleeps == expected_sleeps
     assert response.status_code == (200 if eventual_success and expected_calls == 3 else status)
+
+
+def _write_pull_lock(path: Path, payloads: dict[str, bytes]) -> Path:
+    entries = {
+        name: {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+        for name, payload in payloads.items()
+    }
+    path.write_text(json.dumps({"version": 1, "entries": entries}), encoding="utf-8")
+    return path
+
+
+def test_lock_diff_matches_reordered_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payloads = {"b.tape.json": b"blue", "a.tape.json": b"red"}
+    old = _write_pull_lock(tmp_path / "old.json", payloads)
+    new = _write_pull_lock(tmp_path / "new.json", dict(reversed(payloads.items())))
+    assert cli_main(["lock-diff", str(old), str(old)]) == 0
+    assert capsys.readouterr().out == "No changes.\n"
+    assert cli_main(["lock-diff", str(old), str(new), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"changes": []}
+
+
+def test_lock_diff_reports_paths_without_blobs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = _write_pull_lock(tmp_path / "old.json", {"z": b"old", "keep": b"old", "a": b"old"})
+    new = _write_pull_lock(tmp_path / "new.json", {"keep": b"old", "b": b"old", "a": b"new"})
+    original = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    before = {"size": 3, "sha256": hashlib.sha256(b"old").hexdigest()}
+    after = {"size": 3, "sha256": hashlib.sha256(b"new").hexdigest()}
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("lock-diff should not scan cassettes or contact a remote")
+
+    monkeypatch.setattr("rhinotape.cas_store.build_lockfile", unexpected)
+    monkeypatch.setattr("rhinotape.cas_store.make_remote_blob_callbacks", unexpected)
+    args = ["lock-diff", str(old), str(new)]
+    assert cli_main([*args, "--json"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "changes": [
+            {"path": "a", "status": "modified", "old": before, "new": after},
+            {"path": "b", "status": "added", "old": None, "new": before},
+            {"path": "z", "status": "removed", "old": before, "new": None},
+        ]
+    }
+    assert cli_main(args) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "MODIFIED: 'a'",
+        f"  old: size=3 sha256={before['sha256']}",
+        f"  new: size=3 sha256={after['sha256']}",
+        "ADDED: 'b'",
+        f"  new: size=3 sha256={before['sha256']}",
+        "REMOVED: 'z'",
+        f"  old: size=3 sha256={before['sha256']}",
+    ]
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+
+
+def test_lock_diff_detects_size_only_change(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = _write_pull_lock(tmp_path / "old.json", {"color.tape.json": b"blue"})
+    new = tmp_path / "new.json"
+    data = load_lockfile(old)
+    data["entries"]["color.tape.json"]["size"] += 1
+    new.write_text(json.dumps(data), encoding="utf-8")
+    assert cli_main(["lock-diff", str(old), str(new), "--json"]) == 1
+    (change,) = json.loads(capsys.readouterr().out)["changes"]
+    assert change["status"] == "modified"
+    assert (change["old"]["size"], change["new"]["size"]) == (4, 5)
+
+
+def test_lock_diff_rejects_invalid_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    valid = _write_pull_lock(tmp_path / "valid.json", {})
+    invalid = tmp_path / "invalid.json"
+    assert cli_main(["lock-diff", str(invalid), str(valid)]) == 2
+    assert "Lockfile not found" in capsys.readouterr().err
+    _write_pull_lock(invalid, {"../outside": b"bad"})
+    assert cli_main(["lock-diff", str(valid), str(invalid), "--json"]) == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "Unsafe or malformed store key" in result.err
+
+
+def _unexpected_blob_write(digest: str, data: bytes) -> None:
+    pytest.fail(f"Pull tried to write blob {digest} ({len(data)} bytes) to the remote store")
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_cas_pull_fetches_each_needed_digest_once(tmp_path: Path, force: bool) -> None:
+    shared = b"shared cassette"
+    distinct = b"another cassette"
+    unchanged = b"unchanged cassette"
+    payloads = {
+        "a.tape.json": shared,
+        "b.tape.json": distinct,
+        "c.tape.json": shared,
+        "d.tape.json": unchanged,
+    }
+    lock = _write_pull_lock(tmp_path / LOCKFILE_NAME, payloads)
+    (tmp_path / "d.tape.json").write_bytes(unchanged)
+    blobs = {hashlib.sha256(data).hexdigest(): data for data in payloads.values()}
+    fetched: list[bytes] = []
+
+    def get_blob(digest: str) -> bytes:
+        data = blobs[digest]
+        fetched.append(data)
+        return data
+
+    result = pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write), force=force)
+
+    assert fetched == ([shared, distinct, unchanged] if force else [shared, distinct])
+    assert result == {
+        "files": 4,
+        "downloaded": 4 if force else 3,
+        "up_to_date": 0 if force else 1,
+        "bytes": len(shared) * 2 + len(distinct) + (len(unchanged) if force else 0),
+        "lockfile": str(lock),
+    }
+    for name, data in payloads.items():
+        assert (tmp_path / name).read_bytes() == data
+
+
+def test_cas_pull_refetches_if_verified_destination_changes(tmp_path: Path) -> None:
+    shared = b"shared cassette"
+    distinct = b"another cassette"
+    first = tmp_path / "a.tape.json"
+    duplicate = tmp_path / "c.tape.json"
+    changed = b"!" * len(shared)
+    _write_pull_lock(
+        tmp_path / LOCKFILE_NAME,
+        {first.name: shared, "b.tape.json": distinct, duplicate.name: shared},
+    )
+    shared_digest = hashlib.sha256(shared).hexdigest()
+    fetched: list[str] = []
+
+    def get_blob(digest: str) -> bytes:
+        fetched.append(digest)
+        if digest == shared_digest:
+            return shared
+        first.write_bytes(changed)
+        return distinct
+
+    pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert fetched == [shared_digest, hashlib.sha256(distinct).hexdigest(), shared_digest]
+    assert duplicate.read_bytes() == shared
+    assert first.read_bytes() == changed
+
+
+def test_cas_pull_keeps_existing_file_when_download_fails_verification(tmp_path: Path) -> None:
+    valid = b"valid cassette"
+    target = tmp_path / "a.tape.json"
+    original = b"previous contents"
+    target.write_bytes(original)
+    _write_pull_lock(tmp_path / LOCKFILE_NAME, {target.name: valid})
+
+    def get_blob(digest: str) -> bytes:
+        return b"!" * len(valid)
+
+    with pytest.raises(CorruptCassetteError, match="Checksum or size mismatch"):
+        pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert target.read_bytes() == original
+
+
+def test_cas_pull_checks_each_duplicate_entry_size_before_replacement(tmp_path: Path) -> None:
+    shared = b"shared cassette"
+    target = tmp_path / "b.tape.json"
+    original = b"previous contents"
+    target.write_bytes(original)
+    lock = _write_pull_lock(tmp_path / LOCKFILE_NAME, {"a.tape.json": shared, target.name: shared})
+    data = load_lockfile(lock)
+    data["entries"][target.name]["size"] += 1
+    lock.write_text(json.dumps(data), encoding="utf-8")
+    fetched: list[str] = []
+
+    def get_blob(digest: str) -> bytes:
+        fetched.append(digest)
+        return shared
+
+    with pytest.raises(CorruptCassetteError, match="Checksum or size mismatch"):
+        pull_cassettes(tmp_path, (get_blob, _unexpected_blob_write))
+
+    assert fetched == [hashlib.sha256(shared).hexdigest()]
+    assert target.read_bytes() == original

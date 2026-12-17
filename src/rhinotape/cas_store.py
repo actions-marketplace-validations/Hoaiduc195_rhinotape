@@ -822,6 +822,21 @@ class TieredCassetteStore:
         return sorted(set(self.local.list_keys()) | set(self.remote.list_keys()))
 
 
+def _hash_local_file(path: Path) -> tuple[str, int]:
+    """Hash the stored bytes, including compression, without buffering the file."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_CASSETTE_BYTES:
+                raise CorruptCassetteError(
+                    f"Cassette {path.name!r} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
+                )
+            digest.update(chunk)
+    return digest.hexdigest(), size
+
+
 def build_lockfile(directory: str | Path) -> dict[str, Any]:
     """Scan `directory` for cassettes and return a deterministic v1 CAS lockfile dict."""
     root = Path(directory).resolve()
@@ -839,11 +854,8 @@ def build_lockfile(directory: str | Path) -> dict[str, Any]:
             raise CorruptCassetteError(
                 f"Cassette {rel!r} exceeds MAX_CASSETTE_BYTES ({MAX_CASSETTE_BYTES})."
             )
-        raw = resolved.read_bytes()
-        entries[rel] = {
-            "sha256": hashlib.sha256(raw).hexdigest(),
-            "size": len(raw),
-        }
+        digest, size = _hash_local_file(resolved)
+        entries[rel] = {"sha256": digest, "size": size}
     return {"version": 1, "entries": entries}
 
 
@@ -1052,12 +1064,11 @@ def push_cassettes(
     lock_path: str | Path | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Build/update CAS lockfile and push unique SHA-256 cassette blobs to `remote`."""
+    """Push unique cassette blobs to `remote`, then atomically publish the CAS lockfile."""
     root = Path(directory)
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
     raw_lock = build_lockfile(root)
     payload = (json.dumps(raw_lock, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _atomic_write_bytes(eff_lock, payload)
     entries: dict[str, dict[str, Any]] = {
         validate_store_key(k): {"sha256": str(v["sha256"]).lower(), "size": int(v["size"])}
         for k, v in sorted(raw_lock["entries"].items())
@@ -1079,11 +1090,16 @@ def push_cassettes(
         file_path = (root_resolved / rel_key).resolve()
         if not file_path.is_relative_to(root_resolved):
             raise ValueError(f"Lockfile entry {rel_key!r} escapes {root_resolved}")
-        raw = file_path.read_bytes()
+        raw = _read_verified_destination(file_path, digest, meta["size"])
+        if raw is None:
+            raise CorruptCassetteError(
+                f"Cassette {rel_key!r} changed or became unreadable before upload."
+            )
         put_blob(digest, raw)
         uploaded += 1
         total_bytes += len(raw)
 
+    _atomic_write_bytes(eff_lock, payload)
     return {
         "files": len(entries),
         "uploaded": uploaded,
@@ -1093,27 +1109,101 @@ def push_cassettes(
     }
 
 
+def _read_verified_destination(path: Path, expected_sha: str, expected_size: int) -> bytes | None:
+    """Read a previously resolved local file and verify the exact bytes to transfer."""
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            blob = handle.read(expected_size + 1)
+    except (OSError, RuntimeError):
+        return None
+    if len(blob) == expected_size and hashlib.sha256(blob).hexdigest() == expected_sha:
+        return blob
+    return None
+
+
+def _local_status(dest: Path, expected_sha: str, expected_size: int) -> str:
+    """Classify a local cassette file as `up_to_date`, `missing`, or `different`."""
+    if not dest.is_file():
+        return "missing"
+    try:
+        st_size = dest.stat().st_size
+    except OSError:
+        return "different"
+    if st_size != expected_size:
+        return "different"
+    digest, size = _hash_local_file(dest)
+    if size == expected_size and digest == expected_sha:
+        return "up_to_date"
+    return "different"
+
+
+def _plan_pull(
+    root_resolved: Path,
+    entries: dict[str, dict[str, Any]],
+    *,
+    force: bool,
+    lockfile: Path,
+) -> dict[str, Any]:
+    """Build the read-only dry-run report for `pull_cassettes`."""
+    counts = {"up_to_date": 0, "missing": 0, "different": 0}
+    actions: list[dict[str, str]] = []
+    would_download = 0
+    for rel_key, meta in entries.items():
+        norm_key = validate_store_key(rel_key)
+        dest = (root_resolved / norm_key).resolve()
+        if dest == root_resolved or not dest.is_relative_to(root_resolved):
+            raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
+        status = _local_status(dest, meta["sha256"], meta["size"])
+        counts[status] += 1
+        action = "download" if force or status != "up_to_date" else "skip"
+        if action == "download":
+            would_download += 1
+        actions.append({"path": norm_key, "status": status, "action": action})
+    return {
+        "dry_run": True,
+        "files": len(entries),
+        "up_to_date": counts["up_to_date"],
+        "missing": counts["missing"],
+        "different": counts["different"],
+        "would_download": would_download,
+        "actions": actions,
+        "lockfile": str(lockfile),
+    }
+
+
 def pull_cassettes(
     directory: str | Path,
     remote: str | tuple[Callable[[str], bytes], Callable[[str, bytes], None]],
     *,
     lock_path: str | Path | None = None,
     force: bool = False,
+    dry_run: bool = False,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Pull cassettes listed in `tapes.lock.json` after strict SHA-256 verification before write."""
+    """Pull cassettes listed in `tapes.lock.json` after strict SHA-256 verification before write.
+
+    With `dry_run=True` nothing is created or written and no remote blob is fetched; each
+    lockfile entry is classified as `up_to_date`, `missing`, or `different` against local files.
+    """
     root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
     root_resolved = root.resolve()
     eff_lock = root / LOCKFILE_NAME if lock_path is None else Path(lock_path)
     lock_data = load_lockfile(eff_lock)
     entries: dict[str, dict[str, Any]] = lock_data["entries"]
+
+    if dry_run:
+        return _plan_pull(root_resolved, entries, force=force, lockfile=eff_lock)
+
     get_blob, _ = _resolve_blob_callbacks(remote, transport=transport)
 
     downloaded = 0
     up_to_date = 0
     total_bytes = 0
-    cached_blobs: dict[str, bytes] = {}
+    verified_destinations: dict[str, tuple[Path, int]] = {}
 
     for rel_key, meta in entries.items():
         expected_sha = meta["sha256"]
@@ -1123,23 +1213,23 @@ def pull_cassettes(
         if dest == root_resolved or not dest.is_relative_to(root_resolved):
             raise ValueError(f"Lockfile entry {rel_key!r} escapes root directory {root_resolved}")
 
-        if not force and dest.is_file():
-            try:
-                st_size = dest.stat().st_size
-            except OSError:
-                st_size = -1
-            if st_size == expected_size:
-                existing_raw = dest.read_bytes()
-                if (
-                    len(existing_raw) == expected_size
-                    and hashlib.sha256(existing_raw).hexdigest() == expected_sha
-                ):
-                    up_to_date += 1
-                    continue
+        if not force and _local_status(dest, expected_sha, expected_size) == "up_to_date":
+            up_to_date += 1
+            continue
 
-        if expected_sha in cached_blobs:
-            blob = cached_blobs[expected_sha]
-        else:
+        blob: bytes | None = None
+        previous = verified_destinations.get(expected_sha)
+        if previous is not None:
+            source, verified_size = previous
+            if verified_size != expected_size:
+                raise CorruptCassetteError(
+                    f"Checksum or size mismatch while pulling {norm_key!r}: "
+                    f"expected {expected_sha} ({expected_size}B), "
+                    f"got {expected_sha} ({verified_size}B)."
+                )
+            blob = _read_verified_destination(source, expected_sha, expected_size)
+
+        if blob is None:
             blob = get_blob(expected_sha)
             if len(blob) > MAX_CASSETTE_BYTES:
                 raise CorruptCassetteError(
@@ -1153,9 +1243,8 @@ def pull_cassettes(
                     f"expected {expected_sha} ({expected_size}B), "
                     f"got {actual_sha} ({len(blob)}B)."
                 )
-            cached_blobs[expected_sha] = blob
-
         _atomic_write_bytes(dest, blob)
+        verified_destinations[expected_sha] = (dest, expected_size)
         downloaded += 1
         total_bytes += len(blob)
 
